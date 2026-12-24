@@ -285,6 +285,7 @@ The log records include:
 * ABORT
 * INSERT
 * DELETE
+* CLR (compensation, written while undoing)
 * CHECKPOINT
 
 Each record contains:
@@ -322,7 +323,7 @@ The PageLSN check guarantees redo idempotency.
 
 Traverses loser transactions backwards through `prevLSN` pointers and reverses uncommitted modifications.
 
-For educational simplicity, compensation log records (CLRs) are not implemented.
+Each undone change is logged as a compensation log record (CLR), so a crash during undo resumes where it stopped. Aborting a live transaction rolls back through the same path, and also reverses its index entries.
 
 ---
 

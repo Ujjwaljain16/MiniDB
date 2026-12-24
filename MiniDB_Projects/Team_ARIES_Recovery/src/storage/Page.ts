@@ -80,7 +80,8 @@ export class Page {
     return this.freeSpacePtr - (PAGE_HEADER_SIZE + this.numSlots * SLOT_ENTRY_SIZE);
   }
 
-  insertRecord(data: Buffer): SlotId | null {
+  /** @param canReuse whether an empty slot may be taken; all of them by default. */
+  insertRecord(data: Buffer, canReuse?: (slotId: SlotId) => boolean): SlotId | null {
     let targetSlot = -1;
     const nSlots = this.numSlots;
     const requiredSpace = data.length;
@@ -89,7 +90,7 @@ export class Page {
     for (let i = 0; i < nSlots; i++) {
       const slotOffset = PAGE_HEADER_SIZE + i * SLOT_ENTRY_SIZE;
       const dataOffset = this.buf.readUInt16LE(slotOffset);
-      if (dataOffset === SLOT_TOMBSTONE) {
+      if (dataOffset === SLOT_TOMBSTONE && (!canReuse || canReuse(i as SlotId))) {
         // We can reuse this slot. We just need space for the data.
         const spaceForData = this.freeSpacePtr - (PAGE_HEADER_SIZE + nSlots * SLOT_ENTRY_SIZE);
         if (spaceForData >= requiredSpace) {
@@ -132,6 +133,42 @@ export class Page {
     const slotOffset = PAGE_HEADER_SIZE + slotId * SLOT_ENTRY_SIZE;
     this.buf.writeUInt16LE(this.freeSpacePtr, slotOffset);
     this.buf.writeUInt16LE(data.length, slotOffset + 2);
+  }
+
+  /** Put a deleted record back into its slot, reclaiming dead space if the page is full. */
+  restoreRecord(slotId: SlotId, data: Buffer): void {
+    if (this.freeSpace() < data.length) this.reclaimFor(slotId, data.length);
+    this.forceInsertRecord(slotId, data);
+  }
+
+  /**
+   * Repack live records to make room for `bytes` in `slotId`. Unlike compact(),
+   * empty slots are kept and their bytes stay reserved, because the deletes
+   * that emptied them may still have to be undone.
+   */
+  private reclaimFor(slotId: SlotId, bytes: number): void {
+    const old = Buffer.from(this.buf);
+    let dataStart = PAGE_SIZE;
+    let reserved = 0;
+    for (let i = 0; i < this.numSlots; i++) {
+      const slotOffset = PAGE_HEADER_SIZE + i * SLOT_ENTRY_SIZE;
+      const dataOffset = old.readUInt16LE(slotOffset);
+      const dataLen = old.readUInt16LE(slotOffset + 2);
+      if (dataOffset === SLOT_TOMBSTONE) {
+        if (i !== slotId) reserved += dataLen;
+        continue;
+      }
+      dataStart -= dataLen;
+      old.copy(this.buf, dataStart, dataOffset, dataOffset + dataLen);
+      this.buf.writeUInt16LE(dataStart, slotOffset);
+    }
+
+    const lowest = PAGE_HEADER_SIZE + this.numSlots * SLOT_ENTRY_SIZE + bytes;
+    if (dataStart < lowest) {
+      throw new Error(`Page ${this.pageId}: no room to restore slot ${slotId}`);
+    }
+    // Pages compacted by compact() may have given the reserved bytes away already.
+    this.freeSpacePtr = Math.max(dataStart - reserved, lowest);
   }
 
   deleteRecord(slotId: SlotId): void {

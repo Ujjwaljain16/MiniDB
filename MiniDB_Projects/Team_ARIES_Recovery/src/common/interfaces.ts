@@ -365,6 +365,12 @@ export interface ILockManager {
    */
   releaseAll(txnId: TxnId): void;
 
+  /** Reject the lock requests this transaction is waiting on, keeping the locks it holds. */
+  cancelWaits(txnId: TxnId): void;
+
+  /** Whether any transaction, other than `except` if given, holds a lock on this row. */
+  isLocked(rid: RID, except?: TxnId): boolean;
+
   /**
    * Build the wait-for graph for deadlock detection.
    * Returns a map: txnId → [txnIds that txnId is waiting for].
@@ -413,7 +419,13 @@ export type LogType =
   | 'UPDATE'
   | 'COMMIT'
   | 'ABORT'
-  | 'CHECKPOINT';
+  | 'CHECKPOINT'
+  /**
+   * Compensation record for one undone change: redo writes `afterImage` to the
+   * slot, or empties it when there is none. Never undone itself; its `prevLsn`
+   * is the next record of the transaction still to undo.
+   */
+  | 'CLR';
 
 /**
  * A single WAL log record.
@@ -466,6 +478,9 @@ export interface ILogManager {
    * Used by recovery (redo pass) and SHOW WAL.
    */
   iterator(fromLsn: LSN): AsyncIterableIterator<LogRecord>;
+
+  /** Read the single record at `lsn`, flushed or not. Used by undo. */
+  read(lsn: LSN): Promise<LogRecord>;
 
   /** The LSN of the most recently appended record. */
   currentLsn(): LSN;

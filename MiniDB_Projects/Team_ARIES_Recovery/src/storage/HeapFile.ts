@@ -226,7 +226,10 @@ export class HeapFile implements IHeapFile {
         // Let's use forceInsertRecord which is side-effect-free until called.
         // We will just find a slot manually or just do insertRecord and log it immediately.
         // The user says "Modify page, Set pageLsn".
-        slotId = page.insertRecord(buf);
+        // A slot emptied by a transaction that is still running must stay free
+        // for its rollback; that transaction holds the row lock until it ends.
+        const pageId = targetPageId;
+        slotId = page.insertRecord(buf, slot => !ctx.lockManager.isLocked(makeRID(pageId, slot)));
         if (slotId === null) {
           throw new Error('HeapFile: Failed to insert record into allocated page');
         }

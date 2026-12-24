@@ -21,6 +21,7 @@ class MockLogManager implements ILogManager {
     }
   }
   async *iterator(fromLsn: LSN): AsyncIterableIterator<LogRecord> {}
+  async read(_lsn: LSN): Promise<LogRecord> { throw new Error('not used'); }
   currentLsn(): LSN { return 1 as LSN; }
   async close(): Promise<void> {}
 }

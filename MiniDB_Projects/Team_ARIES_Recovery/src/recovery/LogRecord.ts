@@ -3,7 +3,7 @@
 
 import type { LSN, TxnId, TableId, RID } from '../common/types.js';
 
-export type LogType = 'BEGIN' | 'INSERT' | 'DELETE' | 'UPDATE' | 'COMMIT' | 'ABORT' | 'CHECKPOINT';
+export type LogType = 'BEGIN' | 'INSERT' | 'DELETE' | 'UPDATE' | 'COMMIT' | 'ABORT' | 'CHECKPOINT' | 'CLR';
 
 export interface LogRecord {
   lsn:          LSN;
@@ -24,6 +24,7 @@ const LOG_TYPE_MAP: Record<LogType, number> = {
   COMMIT: 5,
   ABORT: 6,
   CHECKPOINT: 7,
+  CLR: 8,
 };
 
 const INV_LOG_TYPE_MAP: Record<number, LogType> = Object.fromEntries(
@@ -152,4 +153,18 @@ export function decodeLogRecord(buf: Buffer): { record: LogRecord, bytesRead: nu
   const totalLen = buf.readUInt32LE(offset); offset += 4;
 
   return { record: result, bytesRead: offset };
+}
+
+/** Binary search for the encoded record at `lsn` in a list ordered by LSN. */
+export function findRecord(records: readonly { lsn: number; data: Buffer }[], lsn: number): Buffer {
+  let lo = 0;
+  let hi = records.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const entry = records[mid]!;
+    if (entry.lsn === lsn) return entry.data;
+    if (entry.lsn < lsn) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  throw new Error(`No WAL record at LSN ${lsn}`);
 }

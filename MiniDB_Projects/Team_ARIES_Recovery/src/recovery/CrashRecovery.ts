@@ -7,8 +7,7 @@ import { TxnState } from '../common/interfaces.js';
 import { Page } from '../storage/Page.js';
 import { CheckpointManager } from './CheckpointManager.js';
 import { DEFAULT_HEAP_ID } from '../common/config.js';
-import fs from 'fs';
-import path from 'path';
+import { isDataChange, undoPageChange } from './Undo.js';
 
 /** Maps a log record's tableId to the heapId its re-created pages must carry. */
 export type HeapOwnerResolver = (tableId: string | undefined) => number;
@@ -45,6 +44,10 @@ export async function recover(
       if (payload) {
         const decoded = checkpointManager.deserializeCheckpoint(payload);
         activeTxns = decoded.activeTxns;
+        // A finished abort leaves the table, so one listed here was still undoing.
+        for (const txn of activeTxns.values()) {
+          if (txn.state === TxnState.ABORTED) txn.state = TxnState.GROWING;
+        }
         dirtyPageTable = decoded.dirtyPages;
       }
       continue;
@@ -71,7 +74,7 @@ export async function recover(
     }
 
     // Update dirty page table
-    if (['INSERT', 'UPDATE', 'DELETE'].includes(record.type) && record.rid) {
+    if ((isDataChange(record) || record.type === 'CLR') && record.rid) {
       const pageId = record.rid.pageId;
       if (!dirtyPageTable.has(pageId)) {
         dirtyPageTable.set(pageId, record.lsn);
@@ -109,7 +112,7 @@ export async function recover(
 
   iterator = logManager.iterator(redoStartLsn);
   for await (const record of iterator) {
-    if (['INSERT', 'UPDATE', 'DELETE'].includes(record.type) && record.rid) {
+    if ((isDataChange(record) || record.type === 'CLR') && record.rid) {
       const pageId = record.rid.pageId;
       
       // Repeating history
@@ -131,6 +134,9 @@ export async function recover(
             page.deleteRecord(record.rid.slotId);
             page.forceInsertRecord(record.rid.slotId, record.afterImage);
           }
+        } else if (record.type === 'CLR') {
+          page.deleteRecord(record.rid.slotId);
+          if (record.afterImage) page.restoreRecord(record.rid.slotId, record.afterImage);
         }
         page.pageLsn = record.lsn;
         bufferPool.setPageLsn(pageId, record.lsn);
@@ -146,101 +152,32 @@ export async function recover(
   // ── UNDO PASS ─────────────────────────────────────────────────────────────
   console.log(`[CrashRecovery] Starting Undo Pass for ${loserSet.size} losers.`);
   
-  // We need to undo all loser records in reverse chronological order
-  // For simplicity, we can load all records for the losers into memory and sort by LSN descending.
-  // Alternatively, since we know their lastLsn (prevLsn of the transaction),
-  // we can repeatedly fetch log records by LSN. 
-  // However, `iterator()` only goes forward.
-  // Since this is an educational implementation, and memory is fine for the undo queue:
-  
-  // ARIES does a priority queue of nextLsn.
+  // Losers are undone together, newest record first.
   const undoQueue: LSN[] = [];
   for (const txnId of loserSet) {
-    const txn = activeTxns.get(txnId)!;
-    undoQueue.push(txn.prevLsn);
+    undoQueue.push(activeTxns.get(txnId)!.prevLsn);
   }
 
-  // Function to fetch a specific record by LSN
-  // Because we didn't implement random access `readAt` in LogManager,
-  // we'll scan from 0 to collect all loser records.
-  // Note: For a real system, LogManager would read directly using LSN = physical offset.
-  
-  // Wait, I DID implement LSN = physical offset!
-  // So I can just read the log file randomly!
-  // Let's implement a quick reader here.
-  const walPath = path.join(dataDir, 'wal.log');
-  let logFileHandle: fs.promises.FileHandle | null = null;
-  
-  try {
-    logFileHandle = await fs.promises.open(walPath, 'r');
-    
-    // Sort undo queue descending
+  while (undoQueue.length > 0) {
     undoQueue.sort((a, b) => Number(b) - Number(a));
+    const nextLsn = undoQueue.shift()!;
+    if (Number(nextLsn) === -1 || Number(nextLsn) === 0) continue; // -1/0 is invalid/null prevLsn
 
-    while (undoQueue.length > 0) {
-      const nextLsn = undoQueue.shift()!;
-      if (Number(nextLsn) === -1 || Number(nextLsn) === 0) continue; // -1/0 is invalid/null prevLsn
-
-      // Read record
-      // We don't know the size, so we read a chunk
-      const chunk = Buffer.alloc(64 * 1024);
-      await logFileHandle.read(chunk, 0, chunk.length, Number(nextLsn));
-      
-      const { decodeLogRecord } = await import('./LogRecord.js');
-      const { record } = decodeLogRecord(chunk);
-
-      // Undo the operation
-      if (['INSERT', 'UPDATE', 'DELETE'].includes(record.type) && record.rid) {
-        const pageId = record.rid.pageId;
-        const buf = await bufferPool.fetchPage(pageId);
-        const page = new Page(buf);
-
-        if (record.type === 'INSERT') {
-          page.deleteRecord(record.rid.slotId);
-        } else if (record.type === 'DELETE' && record.beforeImage) {
-          if (page.freeSpace() < record.beforeImage.length + 4) {
-            page.compact();
-          }
-          page.forceInsertRecord(record.rid.slotId, record.beforeImage);
-        } else if (record.type === 'UPDATE' && record.beforeImage) {
-          page.deleteRecord(record.rid.slotId);
-          if (page.freeSpace() < record.beforeImage.length + 4) {
-            page.compact();
-          }
-          page.forceInsertRecord(record.rid.slotId, record.beforeImage);
-        }
-
-        // We intentionally SKIP Compensation Log Records (CLRs) as documented in the spec.
-        
-        // Write ABORT record after completing undo for this txn
-        // Wait, ABORT is written at the END of the transaction's undo.
-        // For now, we'll write it when we hit the BEGIN record, or prevLsn = 0.
-        
-        // Since we modify the page, we need a new LSN for the pageLsn.
-        // We can append an ABORT or just an empty dummy record to advance LSN if we were doing CLRs.
-        // Since we don't do CLRs, we just use a generic LogManager append to bump LSN, 
-        // but `pageLsn` needs *some* LSN. We can append a dummy or skip updating it (safe because redo is idempotent).
-        // Let's just update `pageLsn` by grabbing the current LSN from log manager without writing.
-        const newLsn = logManager.currentLsn();
-        page.pageLsn = newLsn;
-        bufferPool.setPageLsn(pageId, newLsn);
-        bufferPool.unpinPage(pageId, true);
-      }
-
-      if (Number(record.prevLsn) !== -1 && Number(record.prevLsn) !== 0) {
-        undoQueue.push(record.prevLsn);
-        undoQueue.sort((a, b) => Number(b) - Number(a));
-      } else {
-        // We reached the beginning of the transaction, it is fully undone.
-        await logManager.append({
-          prevLsn: record.lsn,
-          txnId: record.txnId,
-          type: 'ABORT'
-        });
-      }
+    const record = await logManager.read(nextLsn);
+    if (isDataChange(record) && record.rid) {
+      await undoPageChange(record, bufferPool, logManager);
     }
-  } finally {
-    if (logFileHandle) await logFileHandle.close();
+
+    if (Number(record.prevLsn) !== -1 && Number(record.prevLsn) !== 0) {
+      undoQueue.push(record.prevLsn);
+    } else {
+      // We reached the beginning of the transaction, it is fully undone.
+      await logManager.append({
+        prevLsn: record.lsn,
+        txnId: record.txnId,
+        type: 'ABORT'
+      });
+    }
   }
 
   // Force a checkpoint at the end of recovery to flush all state

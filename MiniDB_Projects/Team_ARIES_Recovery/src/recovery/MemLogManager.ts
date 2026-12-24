@@ -1,6 +1,6 @@
 import type { ILogManager, LogRecord } from '../common/interfaces.js';
 import type { LSN } from '../common/types.js';
-import { encodeLogRecord, decodeLogRecord } from './LogRecord.js';
+import { encodeLogRecord, decodeLogRecord, findRecord } from './LogRecord.js';
 
 /**
  * WAL kept in memory. Records are stored encoded, and an LSN is the record's
@@ -27,6 +27,10 @@ export class MemLogManager implements ILogManager {
       const entry = this.records[i]!;
       if (entry.lsn >= Number(fromLsn)) yield decodeLogRecord(entry.data).record;
     }
+  }
+
+  async read(lsn: LSN): Promise<LogRecord> {
+    return decodeLogRecord(findRecord(this.records, lsn)).record;
   }
 
   currentLsn(): LSN {

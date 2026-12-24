@@ -5,7 +5,7 @@ import path from 'path';
 import type { ILogManager, LogRecord } from '../common/interfaces.js';
 import type { LSN } from '../common/types.js';
 import { INVALID_LSN } from '../common/types.js';
-import { encodeLogRecord, decodeLogRecord } from './LogRecord.js';
+import { encodeLogRecord, decodeLogRecord, findRecord } from './LogRecord.js';
 
 export class LogManager implements ILogManager {
   private logFileHandle: fs.FileHandle | null = null;
@@ -121,6 +121,17 @@ export class LogManager implements ILogManager {
     }
   }
 
+  async read(lsn: LSN): Promise<LogRecord> {
+    if (!this.logFileHandle) await this.init();
+    if (Number(lsn) >= Number(this.flushedLsn_)) {
+      return decodeLogRecord(findRecord(this.logBuffer, lsn)).record;
+    }
+    // A data record holds at most two row images, so it always fits.
+    const chunk = Buffer.alloc(64 * 1024);
+    const { bytesRead } = await this.logFileHandle!.read(chunk, 0, chunk.length, Number(lsn));
+    return decodeLogRecord(chunk.subarray(0, bytesRead)).record;
+  }
+
   currentLsn(): LSN {
     return this.currentLsn_;
   }
@@ -141,6 +152,7 @@ export class NullLogManager implements ILogManager {
   async append(_record: Omit<LogRecord, 'lsn'>): Promise<LSN> { return INVALID_LSN; }
   async flush(_upToLsn: LSN): Promise<void> {}
   async *iterator(_fromLsn: LSN): AsyncIterableIterator<LogRecord> {}
+  async read(lsn: LSN): Promise<LogRecord> { throw new Error(`No WAL record at LSN ${lsn}`); }
   currentLsn(): LSN { return INVALID_LSN; }
   async close(): Promise<void> {}
 }

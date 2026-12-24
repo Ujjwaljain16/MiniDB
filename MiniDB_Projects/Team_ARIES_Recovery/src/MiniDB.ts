@@ -1,4 +1,5 @@
 import path from 'path';
+import { promises as fs } from 'fs';
 import { DiskManager } from './storage/DiskManager.js';
 import { MemDiskManager } from './storage/MemDiskManager.js';
 import { LogManager } from './recovery/LogManager.js';
@@ -19,7 +20,10 @@ import { Binder } from './sql/Binder.js';
 import { PhysicalPlanner } from './optimizer/PhysicalPlanner.js';
 import { Executor } from './execution/Executor.js';
 import type { TxnId, ResultSet } from './common/types.js';
-import type { IDiskManager, ILogManager } from './common/interfaces.js';
+import type { IDiskManager, ILogManager, Transaction } from './common/interfaces.js';
+import type { Statement } from './sql/AST.js';
+import { Mutex } from './common/Mutex.js';
+import { TxnState } from './common/interfaces.js';
 import { POOL_SIZE } from './common/config.js';
 
 export class MiniDB {
@@ -36,6 +40,11 @@ export class MiniDB {
   public executor!: Executor;
 
   private isAcceptingQueries = false;
+  /** Transaction opened with BEGIN; statements run without a txnId belong to it. */
+  private sessionTxnId: TxnId | undefined;
+  private statementTurns = new WeakMap<Transaction, Mutex>();
+  /** File that exists only while the database is closed with every page on disk. */
+  private cleanMarker: string | null = null;
 
   constructor(private readonly dataDir: string, private readonly poolSize: number = 64) {}
 
@@ -52,6 +61,14 @@ export class MiniDB {
     // The catalog is loaded first so pages re-created by redo get their table's heapId
     await recover(this.logManager, this.bufferPool, this.txnManager, this.dataDir, tableId => this.catalog.heapIdOf(tableId));
 
+    const cleanMarker = path.join(this.dataDir, 'clean_shutdown');
+    const wasClean = await fs.unlink(cleanMarker).then(() => true, err => {
+      if (err.code !== 'ENOENT') throw err;
+      return false;
+    });
+    if (!wasClean) await this.catalog.rebuildIndexes();
+    this.cleanMarker = cleanMarker;
+
     this.deadlockDetector = new DeadlockDetector(this.lockManager, this.txnManager);
     this.deadlockDetector.start();
 
@@ -60,11 +77,14 @@ export class MiniDB {
 
   /**
    * An opened database that lives entirely in memory: no file system, no
-   * recovery and no deadlock-detector timer, so it also runs in a browser.
+   * recovery and no timer while nothing waits for a lock, so it also runs in a
+   * browser.
    */
   static async inMemory(opts: { poolSize?: number } = {}): Promise<MiniDB> {
     const db = new MiniDB(':memory:', opts.poolSize ?? POOL_SIZE);
     await db.setup(new MemDiskManager(), new MemLogManager(), new MemCatalogStorage());
+    db.deadlockDetector = new DeadlockDetector(db.lockManager, db.txnManager);
+    db.deadlockDetector.startOnWait(db.lockManager);
     db.isAcceptingQueries = true;
     return db;
   }
@@ -97,6 +117,29 @@ export class MiniDB {
       return this.handleAdminCommand(trimmed);
     }
 
+    const stmt = parseSQL(trimmed);
+    if (stmt.kind === 'begin' || stmt.kind === 'commit' || stmt.kind === 'abort') {
+      return this.controlTransaction(stmt.kind, txnId);
+    }
+
+    const currentTxnId = txnId ?? this.sessionTxnId;
+    if (currentTxnId === undefined) return this.runStatement(stmt);
+    return this.inTurn(currentTxnId, () => this.runStatement(stmt, currentTxnId));
+  }
+
+  /**
+   * Statements of one transaction run one after another: undoing a failed one
+   * walks the transaction's log, which must not hold another's changes too.
+   */
+  private inTurn<T>(txnId: TxnId, statement: () => Promise<T>): Promise<T> {
+    const txn = this.txnManager.getTransaction(txnId);
+    if (!txn) return statement();
+    let turns = this.statementTurns.get(txn);
+    if (!turns) this.statementTurns.set(txn, turns = new Mutex());
+    return turns.run(statement);
+  }
+
+  private async runStatement(stmt: Statement, txnId?: TxnId): Promise<ResultSet> {
     // Wrap in auto-txn if none provided
     let autoCommit = false;
     let currentTxnId = txnId;
@@ -109,9 +152,9 @@ export class MiniDB {
       txn = Array.from(this.txnManager.activeTransactions().values()).find(t => t.txnId === currentTxnId);
       if (!txn) throw new Error('Transaction not found');
     }
+    const savepoint = this.txnManager.savepoint(txn);
 
     try {
-      const stmt = parseSQL(trimmed);
       const ctx = {
         txn,
         txnId: currentTxnId,
@@ -215,9 +258,38 @@ export class MiniDB {
     } catch (err) {
       if (autoCommit && currentTxnId) {
         await this.txnManager.abort(currentTxnId).catch(console.error);
+      } else if (currentTxnId === this.sessionTxnId && txn.state === TxnState.ABORTED) {
+        // The deadlock detector picked this transaction, so BEGIN is needed again.
+        this.sessionTxnId = undefined;
+        await this.txnManager.abort(currentTxnId!);
+      } else if (txn.state !== TxnState.ABORTED) {
+        await this.txnManager.rollbackTo(txn, savepoint);
       }
       throw err;
     }
+  }
+
+  private async controlTransaction(kind: 'begin' | 'commit' | 'abort', txnId?: TxnId): Promise<ResultSet> {
+    const current = txnId ?? this.sessionTxnId;
+    if (kind === 'begin') {
+      if (current !== undefined) throw new Error('A transaction is already active');
+      this.sessionTxnId = (await this.txnManager.begin()).txnId;
+      return { columns: ['Result'], rows: [['Transaction started']] };
+    }
+
+    if (current === undefined) throw new Error('No transaction is active');
+    if (current === this.sessionTxnId) this.sessionTxnId = undefined;
+    if (kind === 'abort') {
+      await this.txnManager.abort(current);
+      return { columns: ['Result'], rows: [['Transaction rolled back']] };
+    }
+    try {
+      await this.inTurn(current, () => this.txnManager.commit(current));
+    } catch (err) {
+      await this.txnManager.abort(current).catch(console.error);
+      throw err;
+    }
+    return { columns: ['Result'], rows: [['Transaction committed']] };
   }
 
   private async handleAdminCommand(cmd: string): Promise<ResultSet> {
@@ -285,17 +357,28 @@ export class MiniDB {
       this.deadlockDetector.stop();
     }
 
-    if (this.logManager) {
-      await this.logManager.flush(this.logManager.currentLsn());
-      await this.logManager.close();
+    if (this.sessionTxnId !== undefined) {
+      await this.txnManager.abort(this.sessionTxnId);
+      this.sessionTxnId = undefined;
     }
 
     if (this.bufferPool) {
       await this.bufferPool.flushAll();
     }
 
+    if (this.logManager) {
+      await this.logManager.flush(this.logManager.currentLsn());
+      await this.logManager.close();
+    }
+
     if (this.diskManager) {
       await this.diskManager.close();
     }
+
+    // Recovery will undo unfinished transactions in the heap but not in the indexes.
+    if (this.cleanMarker && this.txnManager.activeTransactions().size === 0) {
+      await fs.writeFile(this.cleanMarker, '');
+    }
+    this.cleanMarker = null;
   }
 }

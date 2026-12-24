@@ -68,9 +68,9 @@ function transformStatement(stmt: CstNode): Statement {
     case 'create_table_stmt': return transformCreateTable(stmt);
     case 'create_index_stmt': return transformCreateIndex(stmt);
     case 'drop_table_stmt': return transformDropTable(stmt);
-    case 'begin_stmt': return { kind: 'begin' };
-    case 'commit_stmt': return { kind: 'commit' };
-    case 'rollback_stmt': return { kind: 'abort' };
+    case 'start_transaction_stmt': return { kind: 'begin' };
+    case 'commit_transaction_stmt': return { kind: 'commit' };
+    case 'rollback_transaction_stmt': return { kind: 'abort' };
     case 'explain_stmt': return transformExplain(stmt);
     case 'analyze_stmt': return transformAnalyze(stmt);
     case 'update_stmt':

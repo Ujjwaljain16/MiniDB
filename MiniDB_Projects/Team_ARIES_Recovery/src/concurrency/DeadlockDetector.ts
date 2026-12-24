@@ -1,8 +1,10 @@
 import type { ILockManager, ITxnManager } from '../common/interfaces.js';
 import type { TxnId } from '../common/types.js';
+import type { LockManager } from './LockManager.js';
 
 export class DeadlockDetector {
   private intervalId?: NodeJS.Timeout;
+  private onlyWhileWaiting = false;
 
   constructor(
     private lockManager: ILockManager,
@@ -17,6 +19,20 @@ export class DeadlockDetector {
     if (this.intervalId.unref) this.intervalId.unref();
   }
 
+  /** Instead of running all the time, run from when a transaction has to wait until none does. */
+  startOnWait(lockManager: LockManager): void {
+    this.onlyWhileWaiting = true;
+    lockManager.onWait = () => {
+      this.start();
+      // Node must not exit before this wait has been checked once.
+      this.intervalId?.ref?.();
+    };
+  }
+
+  get running(): boolean {
+    return this.intervalId !== undefined;
+  }
+
   stop(): void {
     if (this.intervalId) {
       clearInterval(this.intervalId);
@@ -26,6 +42,10 @@ export class DeadlockDetector {
 
   detect(): void {
     const graph = this.lockManager.buildWaitForGraph();
+    if (this.onlyWhileWaiting) {
+      if (graph.size === 0) return this.stop();
+      this.intervalId?.unref?.();
+    }
     const cycle = this.dfsFindCycle(graph);
     
     if (cycle && cycle.length > 0) {

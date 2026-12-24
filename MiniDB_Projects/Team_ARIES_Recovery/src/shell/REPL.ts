@@ -6,12 +6,6 @@ import { promisify } from 'util';
 const execAsync = promisify(exec);
 const db = new MiniDB('data');
 
-const rl = readline.createInterface({
-  input:  process.stdin,
-  output: process.stdout,
-  prompt: 'minidb> ',
-});
-
 const BANNER = `================================================
  MiniDB v1.0
  Advanced Database Management System Capstone
@@ -39,6 +33,7 @@ SQL:
  DELETE
  EXPLAIN
  ANALYZE
+ BEGIN / COMMIT / ROLLBACK
 
 Internal:
  SHOW BUFFER_POOL
@@ -60,6 +55,12 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  // Created only now: readline discards lines that arrive before anything reads them.
+  const rl = readline.createInterface({
+    input:  process.stdin,
+    output: process.stdout,
+    prompt: 'minidb> ',
+  });
   rl.prompt();
 
   let buffer = '';
@@ -141,6 +142,9 @@ async function main(): Promise<void> {
     }
     rl.prompt();
   }
+
+  // Input ended without \exit, as it does when piped from a file.
+  await db.close();
 }
 
 function formatResult(result: any, executionMs: number): string {

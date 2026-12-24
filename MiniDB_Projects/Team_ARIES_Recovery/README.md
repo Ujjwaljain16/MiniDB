@@ -237,6 +237,16 @@ The optimizer automatically selects an index scan when an available index has a 
 
 MiniDB guarantees serializable execution through Strict Two-Phase Locking.
 
+## SQL Transactions
+
+```sql
+BEGIN;
+INSERT INTO users VALUES (1, 'Ada');
+ROLLBACK; -- or COMMIT
+```
+
+A `MiniDB` instance has one such transaction at a time, and every statement run without an explicit transaction id joins it. Outside `BEGIN`, each statement commits by itself. A statement that fails undoes only its own changes and leaves the transaction open. `CREATE TABLE` and `CREATE INDEX` are not undone by `ROLLBACK`.
+
 Implemented components:
 
 ## Lock Manager
@@ -424,6 +434,12 @@ As a result:
 Schema and index metadata are stored in `catalog.json`.
 
 A crash during DDL persistence could theoretically leave catalog metadata inconsistent with physical storage.
+
+---
+
+## Index Pages Are Not WAL Protected
+
+After a crash, every index is rebuilt from its table when the database opens, so that first open takes longer on large tables. The pages of the old index are not reclaimed.
 
 ---
 

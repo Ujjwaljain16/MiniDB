@@ -4,7 +4,7 @@ import { makeRID, colByteSize } from '../common/types.js';
 import { Page } from './Page.js';
 import { FreeSpaceMap } from './FreeSpaceMap.js';
 import type { ExecContext } from '../common/interfaces.js';
-import { LogType } from '../common/interfaces.js';
+import { LockMode, LogType } from '../common/interfaces.js';
 import { DEFAULT_HEAP_ID, SLOT_ENTRY_SIZE } from '../common/config.js';
 
 export function serializeTuple(tuple: Tuple, schema: Schema): Buffer {
@@ -198,12 +198,22 @@ export class HeapFile implements IHeapFile {
     const requiredBytes = buf.length;
 
     // A new record also needs a slot directory entry on the page
-    let targetPageId = await this.fsm.findFreePageAmong(requiredBytes + SLOT_ENTRY_SIZE, own);
-    let pageBuf: Buffer;
+    const requiredSpace = requiredBytes + SLOT_ENTRY_SIZE;
+    let targetPageId = await this.fsm.findFreePageAmong(requiredSpace, own);
+    let pageBuf: Buffer | null = null;
 
-    if (targetPageId !== null) {
+    while (targetPageId !== null) {
       pageBuf = await this.bufferPool.fetchPage(targetPageId);
-    } else {
+      const freeSpace = new Page(pageBuf).freeSpace();
+      if (freeSpace >= requiredSpace) break;
+
+      // The map is only a hint: another insert may have used the space since.
+      this.bufferPool.unpinPage(targetPageId, false);
+      await this.fsm.updateFreeSpace(targetPageId, freeSpace);
+      targetPageId = await this.fsm.findFreePageAmong(requiredSpace, own);
+    }
+
+    if (targetPageId === null || pageBuf === null) {
       let newPId: PageId;
       [newPId, pageBuf] = await this.bufferPool.newPage();
       targetPageId = newPId;
@@ -234,6 +244,9 @@ export class HeapFile implements IHeapFile {
           throw new Error('HeapFile: Failed to insert record into allocated page');
         }
         rid = makeRID(targetPageId, slotId);
+        // Nobody else holds this slot, so the lock is taken before any other
+        // statement can see the row.
+        const locked = ctx.lockManager.acquireRowLock(ctx.txn.txnId, rid, LockMode.X);
         
         const lsn = await ctx.logManager.append({
           txnId: ctx.txn.txnId,
@@ -243,6 +256,7 @@ export class HeapFile implements IHeapFile {
           rid,
           afterImage: buf
         });
+        await locked;
         ctx.txn.prevLsn = lsn;
         this.bufferPool.setPageLsn(targetPageId, lsn);
       } else {
@@ -310,7 +324,11 @@ export class HeapFile implements IHeapFile {
     return await this.insertTuple(newTuple, schema);
   }
 
-  async *scan(schema: Schema): AsyncIterableIterator<[RID, Tuple]> {
+  scan(schema: Schema): AsyncIterableIterator<[RID, Tuple]> {
+    return this.scanPending(schema, () => false) as AsyncIterableIterator<[RID, Tuple]>;
+  }
+
+  async *scanPending(schema: Schema, isPending: (rid: RID) => boolean): AsyncIterableIterator<[RID, Tuple | null]> {
     const own = await this.pages();
     // Pages this heap gains during the scan are not visited, as before.
     const numPages = own.length;
@@ -321,11 +339,13 @@ export class HeapFile implements IHeapFile {
         const page = new Page(buf);
         const numSlots = page.numSlots;
         for (let slotId = 0; slotId < numSlots; slotId++) {
-          const recordBuf = page.getRecord(slotId as any);
-          if (recordBuf !== null) {
-            const tuple = deserializeTuple(recordBuf, schema);
-            yield [makeRID(pageId, slotId), tuple];
+          const rid = makeRID(pageId, slotId);
+          if (isPending(rid)) {
+            yield [rid, null];
+            continue;
           }
+          const recordBuf = page.getRecord(slotId as any);
+          if (recordBuf !== null) yield [rid, deserializeTuple(recordBuf, schema)];
         }
       } finally {
         this.bufferPool.unpinPage(pageId as PageId, false);

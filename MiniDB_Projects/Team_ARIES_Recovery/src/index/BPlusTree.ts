@@ -3,9 +3,12 @@ import type { ColValue, RID, PageId, ColumnDef } from '../common/types.js';
 import { NULL_PAGE_ID } from '../common/types.js';
 import { BPlusNode } from './BPlusNode.js';
 import { compareKeys } from './BPlusKeyUtils.js';
+import { Mutex } from '../common/Mutex.js';
 
 export class BPlusTree implements IBPlusTree {
   private _rootPageId: PageId;
+  /** Splits and merges touch several pages, so changes and range reads take turns. */
+  private access = new Mutex();
 
   constructor(
     private bufferPool: IBufferPool,
@@ -75,8 +78,14 @@ export class BPlusTree implements IBPlusTree {
    * null `low` starts at the leftmost leaf, null `high` runs to the last leaf.
    * Stopping the iterator early (return()) unpins the leaf it was on.
    */
+  /** Reads the whole range first: the caller may wait for row locks between entries while the tree changes. */
   async *searchRange(low: ColValue | null, high: ColValue | null): AsyncIterableIterator<RID> {
-    if (this._rootPageId === NULL_PAGE_ID) return;
+    yield* await this.access.run(() => this.collectRange(low, high));
+  }
+
+  private async collectRange(low: ColValue | null, high: ColValue | null): Promise<RID[]> {
+    const rids: RID[] = [];
+    if (this._rootPageId === NULL_PAGE_ID) return rids;
 
     let pageId = this._rootPageId;
     let currentNode: BPlusNode | null = null;
@@ -107,7 +116,7 @@ export class BPlusTree implements IBPlusTree {
           }
 
           if (low === null || compareKeys(key, low, this.colDef) >= 0) {
-            yield rid;
+            rids.push(rid);
           }
         }
         
@@ -131,6 +140,7 @@ export class BPlusTree implements IBPlusTree {
         this.bufferPool.unpinPage(currentNode.pageId, false);
       }
     }
+    return rids;
   }
 
   /**
@@ -198,7 +208,11 @@ export class BPlusTree implements IBPlusTree {
     return lo;
   }
 
-  async insert(key: ColValue, rid: RID): Promise<void> {
+  insert(key: ColValue, rid: RID): Promise<void> {
+    return this.access.run(() => this.insertEntry(key, rid));
+  }
+
+  private async insertEntry(key: ColValue, rid: RID): Promise<void> {
     key = this.storedKey(key);
     if (this._rootPageId === NULL_PAGE_ID) {
       // Create new root leaf node
@@ -370,7 +384,11 @@ export class BPlusTree implements IBPlusTree {
    * Remove the entry for `key`. With duplicate keys, pass the row's `rid` so
    * the entry of that row (not just any row with the same key) is removed.
    */
-  async delete(key: ColValue, rid?: RID): Promise<void> {
+  delete(key: ColValue, rid?: RID): Promise<void> {
+    return this.access.run(() => this.deleteEntry(key, rid));
+  }
+
+  private async deleteEntry(key: ColValue, rid?: RID): Promise<void> {
     if (this._rootPageId === NULL_PAGE_ID) return;
 
     const found = await this.findLeafEntry(this._rootPageId, this.storedKey(key), rid, []);

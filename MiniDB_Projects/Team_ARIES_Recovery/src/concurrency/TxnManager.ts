@@ -1,15 +1,19 @@
-import type { ITxnManager, ILockManager, ILogManager, Transaction } from '../common/interfaces.js';
+import type { ITxnManager, ILockManager, ILogManager, LogRecord, Transaction } from '../common/interfaces.js';
 import { TxnState } from '../common/interfaces.js';
 import type { TxnId, LSN } from '../common/types.js';
 import { INVALID_LSN } from '../common/types.js';
+import { isDataChange } from '../recovery/Undo.js';
 
 export class TxnManager implements ITxnManager {
   private nextTxnId = 1 as TxnId;
   private active = new Map<TxnId, Transaction>();
+  private aborting = new Map<TxnId, Promise<void>>();
 
   constructor(
     private lockManager: ILockManager,
-    private logManager: ILogManager
+    private logManager: ILogManager,
+    /** Reverses one logged change and returns the LSN of its compensation record. */
+    private undoChange?: (record: LogRecord) => Promise<LSN>
   ) {}
 
   async begin(): Promise<Transaction> {
@@ -63,12 +67,35 @@ export class TxnManager implements ITxnManager {
       throw new Error(`Cannot abort: Txn ${txnId} already committed`);
     }
 
+    // The deadlock detector and the victim's own failed statement can both abort
+    // it; they must share one rollback.
+    let rollback = this.aborting.get(txnId);
+    if (!rollback) {
+      rollback = this.rollback(txn).finally(() => this.aborting.delete(txnId));
+      this.aborting.set(txnId, rollback);
+    }
+    return rollback;
+  }
+
+  private async rollback(txn: Transaction): Promise<void> {
+    const { txnId } = txn;
+
     // Mark as aborted immediately to stop further operations
     txn.state = TxnState.ABORTED;
 
-    // TODO (Phase 6): Undo all changes (walk prevLsn chain, apply beforeImages)
-    // For now, in Phase 5, we just write the ABORT record and release locks.
-    
+    // A statement still waiting for a lock must not resume in the middle of the undo.
+    this.lockManager.cancelWaits(txnId);
+
+    let nextLsn = txn.prevLsn;
+    while (nextLsn !== txn.beginLsn) {
+      const record = await this.logManager.read(nextLsn);
+      if (isDataChange(record)) {
+        if (!this.undoChange) throw new Error(`Cannot undo ${record.type} of txn ${txnId}: no undo handler`);
+        txn.prevLsn = await this.undoChange(record);
+      }
+      nextLsn = record.prevLsn;
+    }
+
     const lsn = await this.logManager.append({
       txnId,
       type: 'ABORT',

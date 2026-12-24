@@ -13,6 +13,11 @@ export function indexScanCost(rowCount: number, selectivity: number): number {
   return (btreeHeight * PAGE_READ_COST) + (selectivity * rowCount * PAGE_READ_COST);
 }
 
+/** CPU cost of joining two inputs that are already read; building costs more than probing. */
+export function hashJoinCost(probeRows: number, buildRows: number): number {
+  return (probeRows + 2 * buildRows) / ROWS_PER_PAGE;
+}
+
 export function estimateSelectivity(pred: BoundExpression, tableStats: TableStats | undefined): number {
   const DEFAULT_SELECTIVITY = 0.1;
 

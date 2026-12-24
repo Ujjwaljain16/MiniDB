@@ -12,6 +12,7 @@ class MockLogManager implements ILogManager {
   async append(_record: Omit<LogRecord, 'lsn'>): Promise<LSN> { return 1 as LSN; }
   async flush(_upToLsn: LSN): Promise<void> {}
   async *iterator(_fromLsn: LSN): AsyncIterableIterator<LogRecord> {}
+  async read(_lsn: LSN): Promise<LogRecord> { throw new Error('not used'); }
   currentLsn(): LSN { return 1 as LSN; }
   async close(): Promise<void> {}
 }

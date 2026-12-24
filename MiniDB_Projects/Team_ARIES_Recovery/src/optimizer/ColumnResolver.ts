@@ -40,10 +40,12 @@ function resolve(node: PhysicalNode): { node: PhysicalNode; layout: LayoutEntry[
       const left = resolve(node.left);
       const right = resolve(node.right);
       const layout = [...left.layout, ...right.layout];
-      return {
-        node: { ...node, left: left.node, right: right.node, condition: rewrite(node.condition, layout) },
-        layout,
-      };
+      const resolved = { ...node, left: left.node, right: right.node, condition: rewrite(node.condition, layout) };
+      if (resolved.kind === 'phys_hash_join') {
+        resolved.leftKeys = resolved.leftKeys.map(k => rewrite(k, left.layout));
+        resolved.rightKeys = resolved.rightKeys.map(k => rewrite(k, right.layout));
+      }
+      return { node: resolved, layout };
     }
     case 'phys_project': {
       const child = resolve(node.child);

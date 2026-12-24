@@ -13,6 +13,7 @@ import { LockManager } from './concurrency/LockManager.js';
 import { TxnManager } from './concurrency/TxnManager.js';
 import { DeadlockDetector } from './concurrency/DeadlockDetector.js';
 import { recover } from './recovery/CrashRecovery.js';
+import { undoChange } from './recovery/Undo.js';
 import { parseSQL } from './sql/Parser.js';
 import { Binder } from './sql/Binder.js';
 import { PhysicalPlanner } from './optimizer/PhysicalPlanner.js';
@@ -78,7 +79,8 @@ export class MiniDB {
     await this.catalog.load();
 
     this.lockManager = new LockManager();
-    this.txnManager = new TxnManager(this.lockManager, logManager);
+    this.txnManager = new TxnManager(this.lockManager, logManager,
+      record => undoChange(record, this.bufferPool, logManager, this.catalog));
 
     this.binder = new Binder(this.catalog);
     this.planner = new PhysicalPlanner(this.catalog);

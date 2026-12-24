@@ -38,13 +38,12 @@ describe('JoinOrderer', () => {
 
     const plan = orderer.orderJoins([a, b, c], conditions);
     
-    // With exhaustive, we expect the order that minimizes intermediate results.
-    // Joining B and A first gives 100 * 1000 * 0.1 = 10000 rows.
-    // Cost: A=10, B=1.
-    // If we join B(outer) and A(inner), outer=100, inner=10 => cost = 1 + 100*10 = 1001.
-    // If we join B and C first gives 100 * 10000 * 0.1 = 100000 rows.
-    // Best plan will start with B and A, or A and B.
-    expect(plan.kind).toBe('phys_nlj');
+    // Joining A and B first gives 1000 * 100 * 0.1 = 10000 rows; any pair with C gives at least 100000.
+    // Both joins are equalities on far more than a few rows, so both are hashed.
+    const top = plan as any;
+    expect(top.kind).toBe('phys_hash_join');
+    const lower = [top.left, top.right].find(n => n.kind === 'phys_hash_join');
+    expect([lower.left.tableId, lower.right.tableId]).toEqual(['A', 'B']);
   });
 
   it('orders 4 tables optimally (greedy left-deep)', () => {

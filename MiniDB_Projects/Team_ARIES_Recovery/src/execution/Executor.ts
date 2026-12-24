@@ -9,6 +9,7 @@ import { IndexScanOp } from './operators/IndexScanOp.js';
 import { FilterOp } from './operators/FilterOp.js';
 import { ProjectOp } from './operators/ProjectOp.js';
 import { NestedLoopJoinOp } from './operators/NestedLoopJoinOp.js';
+import { HashJoinOp } from './operators/HashJoinOp.js';
 import { InsertOp } from './operators/InsertOp.js';
 import { DeleteOp } from './operators/DeleteOp.js';
 import { LimitOp } from './operators/LimitOp.js';
@@ -87,7 +88,8 @@ export class Executor {
         inner = new NestedLoopJoinOp(plan, buildChild as any);
         break;
       case 'phys_hash_join':
-        throw new Error('Hash Join not implemented in this version.');
+        inner = new HashJoinOp(plan, buildChild as any);
+        break;
       case 'phys_insert':
         inner = new InsertOp(plan);
         break;

@@ -102,6 +102,22 @@ export class LockManager implements ILockManager {
     }
   }
 
+  cancelWaits(txnId: TxnId): void {
+    for (const queue of this.lockTable.values()) {
+      const cancelled = queue.waiting.filter(r => r.txnId === txnId);
+      if (cancelled.length === 0) continue;
+      queue.waiting = queue.waiting.filter(r => r.txnId !== txnId);
+      for (const req of cancelled) {
+        req.reject?.(new Error(`Transaction ${txnId} aborted while waiting for lock`));
+      }
+      this.grantWaiters(queue);
+    }
+  }
+
+  isLocked(rid: RID, except?: TxnId): boolean {
+    return this.lockTable.get(ridKey(rid))?.granted.some(r => r.txnId !== except) ?? false;
+  }
+
   private grantWaiters(queue: LockQueue): void {
     // Attempt to promote waiting transactions to granted
     // Must respect FIFO order.

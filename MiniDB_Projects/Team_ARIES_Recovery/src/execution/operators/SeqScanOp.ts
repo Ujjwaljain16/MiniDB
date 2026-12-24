@@ -23,17 +23,24 @@ export class SeqScanOp extends Operator {
   }
 
   async next(): Promise<TupleSlot | null> {
-    const result = await this.iterator!.next();
-    if (result.done) {
-      return null;
+    const { lockManager, txn, catalog } = this.ctx;
+    while (true) {
+      const result = await this.iterator!.next();
+      if (result.done) {
+        return null;
+      }
+
+      const [rid, tuple] = result.value;
+
+      // Strict 2PL: Acquire Shared Lock for read visibility
+      const contended = lockManager.isLocked(rid, txn.txnId);
+      await lockManager.acquireRowLock(txn.txnId, rid, LockMode.S);
+      if (!contended) return { tuple, rid };
+
+      // The holder may have rolled the row back while we waited for it.
+      const current = await catalog.getTable(this.plan.tableId).heapFile.getTuple(rid, this.plan.schema);
+      if (current) return { tuple: current, rid };
     }
-
-    const [rid, tuple] = result.value;
-
-    // Strict 2PL: Acquire Shared Lock for read visibility
-    await this.ctx.lockManager.acquireRowLock(this.ctx.txn.txnId, rid, LockMode.S);
-
-    return { tuple, rid };
   }
 
   async close(): Promise<void> {

@@ -117,7 +117,7 @@ describe('PhysicalPlanner & Explain', () => {
     expect(explain).not.toContain('phys_index_scan');
   });
 
-  it('plans a nested loop join', () => {
+  it('plans a hash join for an equality between large tables', () => {
     const ast = parseSQL('SELECT u.name, o.amount FROM users u JOIN orders o ON u.id = o.user_id');
     const binder = new Binder(catalog);
     const logicalPlan = binder.bind(ast);
@@ -126,7 +126,7 @@ describe('PhysicalPlanner & Explain', () => {
     const physicalPlan = planner.plan(logicalPlan);
     
     const explain = explainTree(physicalPlan);
-    expect(explain).toContain('phys_nlj');
+    expect(explain).toContain('phys_hash_join [u.id = o.user_id]');
   });
 
   it('resolves join columns to their offset in the joined row without touching the logical plan', () => {

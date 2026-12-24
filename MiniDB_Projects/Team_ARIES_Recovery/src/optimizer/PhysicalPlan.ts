@@ -71,8 +71,13 @@ export interface PhysNLJ extends PhysBase {
 export interface PhysHashJoin extends PhysBase {
   kind: 'phys_hash_join';
   left: PhysicalNode;
+  /** Build side: read once into the hash table. */
   right: PhysicalNode;
+  /** The whole join condition, including the equalities below. */
   condition: BoundExpression;
+  /** `leftKeys[i] = rightKeys[i]`, each side reading only its own input's row. */
+  leftKeys: BoundExpression[];
+  rightKeys: BoundExpression[];
 }
 
 export interface PhysInsert extends PhysBase {

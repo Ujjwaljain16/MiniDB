@@ -244,7 +244,7 @@ describe('SQL correctness', () => {
       await loadUsers(300);
       const res = await db.execute(`EXPLAIN ${SELF_JOIN}`);
       const text = String(res.rows[0]![0]);
-      expect(text).toContain('phys_nlj [u1.id = u2.age]');
+      expect(text).toContain('phys_hash_join [u1.id = u2.age]');
       expect(text).toContain('phys_index_scan [users AS u1 using idx_id: id = 25]');
       expect(text).toContain('phys_filter [u1.id = 25]');
       expect(text).toContain('phys_seq_scan [users AS u2]');
@@ -267,9 +267,9 @@ describe('SQL correctness', () => {
       expect(plan).toMatchObject({ kind: 'phys_limit', label: 'Limit', detail: '3', estRows: 3, actualRows: 3 });
       expect(plan.timeMs).toBeGreaterThanOrEqual(0);
       const join = plan.children[0]!.children[0]!;
-      expect(join).toMatchObject({ label: 'Nested Loop Join', detail: 'u1.id = u2.age' });
-      expect(join.children.map(c => c.label)).toEqual(['Filter', 'Seq Scan']);
-      expect(join.children[0]!.children[0]).toMatchObject({ label: 'Index Scan', actualRows: 1 });
+      expect(join).toMatchObject({ label: 'Hash Join', detail: 'u1.id = u2.age' });
+      expect(join.children.map(c => c.label)).toEqual(['Seq Scan', 'Filter']);
+      expect(join.children[1]!.children[0]).toMatchObject({ label: 'Index Scan', actualRows: 1 });
 
       const del = await db.execute('DELETE FROM users WHERE id = 1');
       expect(del.plan).toMatchObject({ label: 'Delete', detail: 'FROM users' });

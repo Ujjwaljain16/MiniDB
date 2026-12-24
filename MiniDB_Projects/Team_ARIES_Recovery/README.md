@@ -193,6 +193,7 @@ Implemented operators include:
 * Filter
 * Projection
 * Nested Loop Join
+* Hash Join (equi-joins)
 * Insert
 * Delete
 

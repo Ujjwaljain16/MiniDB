@@ -1,7 +1,8 @@
-import type { PhysicalNode, PhysNLJ } from './PhysicalPlan.js';
+import type { PhysicalNode, PhysNLJ, PhysHashJoin } from './PhysicalPlan.js';
 import type { BoundExpression } from '../sql/LogicalPlan.js';
 import type { ICatalog } from '../common/interfaces.js';
-import { andAll, tablesReferenced } from './Predicates.js';
+import { andAll, equiJoinKeys, tablesReferenced } from './Predicates.js';
+import { hashJoinCost } from './CostModel.js';
 
 export interface JoinNode {
   node: PhysicalNode;
@@ -106,7 +107,7 @@ export class JoinOrderer {
     // Wait, cost is usually IO cost. 
     // If right is a sequence scan, its cost is right.cost.
     // NLJ cost: outerRows * innerCost
-    const estCost = left.node.estCost + (left.estRows * right.node.estCost);
+    const estCost = left.node.estCost + (Math.max(1, left.estRows) * right.node.estCost);
 
     const nlj: PhysNLJ = {
       kind: 'phys_nlj',
@@ -121,7 +122,14 @@ export class JoinOrderer {
       estCost
     };
 
-    return nlj;
+    const { leftKeys, rightKeys } = equiJoinKeys(applicable, left.tables, right.tables);
+    if (leftKeys.length === 0) return nlj;
+
+    const hashCost = left.node.estCost + right.node.estCost + hashJoinCost(left.estRows, right.estRows);
+    if (nlj.estCost <= hashCost) return nlj;
+
+    const hashJoin: PhysHashJoin = { ...nlj, kind: 'phys_hash_join', leftKeys, rightKeys, estCost: hashCost };
+    return hashJoin;
   }
 
   /**

@@ -34,6 +34,29 @@ export function andAll(preds: BoundExpression[]): BoundExpression {
   return preds.reduce((acc, p) => ({ kind: 'bound_logical', op: 'AND', left: acc, right: p }));
 }
 
+/** The two sides of every `left expr = right expr` conjunct, i.e. the keys a hash join can use. */
+export function equiJoinKeys(
+  conjuncts: BoundExpression[], leftTables: Set<string>, rightTables: Set<string>
+): { leftKeys: BoundExpression[]; rightKeys: BoundExpression[] } {
+  const readsOnly = (expr: BoundExpression, tables: Set<string>) => {
+    const refs = [...tablesReferenced(expr)];
+    return refs.length > 0 && refs.every(t => tables.has(t));
+  };
+  const leftKeys: BoundExpression[] = [];
+  const rightKeys: BoundExpression[] = [];
+  for (const conj of conjuncts) {
+    if (conj.kind !== 'bound_binary' || conj.op !== '=') continue;
+    if (readsOnly(conj.left, leftTables) && readsOnly(conj.right, rightTables)) {
+      leftKeys.push(conj.left);
+      rightKeys.push(conj.right);
+    } else if (readsOnly(conj.right, leftTables) && readsOnly(conj.left, rightTables)) {
+      leftKeys.push(conj.right);
+      rightKeys.push(conj.left);
+    }
+  }
+  return { leftKeys, rightKeys };
+}
+
 export interface KeyRange {
   low: ColValue | null;
   high: ColValue | null;

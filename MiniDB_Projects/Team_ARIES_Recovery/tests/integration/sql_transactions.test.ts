@@ -49,6 +49,68 @@ describe('BEGIN, COMMIT and ROLLBACK', () => {
     expect(await rows()).toEqual([[1]]);
   });
 
+  describe('when a statement fails partway', () => {
+    const TOO_BIG = `(9, '${'x'.repeat(5000)}')`; // fits the column but not a page
+    const all = async () => (await db.execute('SELECT id FROM w')).rows;
+
+    beforeEach(async () => {
+      await db.execute('CREATE TABLE w (id INT, s VARCHAR(6000))');
+      await db.execute('CREATE INDEX idx ON w (id)');
+      await db.execute("INSERT INTO w VALUES (1, 'a'), (2, 'b')");
+      await db.execute('BEGIN');
+      await db.execute('DELETE FROM w WHERE id = 1');
+      await db.execute("INSERT INTO w VALUES (3, 'c')");
+      await expect(db.execute(`INSERT INTO w VALUES (4, 'd'), (5, 'e'), ${TOO_BIG}`)).rejects.toThrow('Failed to insert');
+    });
+
+    it('undoes only that statement and commits the rest', async () => {
+      expect(await all()).toEqual([[2], [3]]);
+      await db.execute("INSERT INTO w VALUES (6, 'f')");
+      await db.execute('COMMIT');
+      expect(await all()).toEqual([[2], [3], [6]]);
+      for (const [id, found] of [[1, 0], [3, 1], [4, 0], [6, 1]]) {
+        expect((await db.execute(`SELECT id FROM w WHERE id = ${id}`)).rows).toHaveLength(found!);
+      }
+    });
+
+    it('can still roll everything back', async () => {
+      await db.execute("INSERT INTO w VALUES (6, 'f')");
+      await db.execute('ROLLBACK');
+      expect(await all()).toEqual([[1], [2]]);
+      expect((await db.execute('SELECT id FROM w WHERE id = 1')).rows).toEqual([[1]]);
+    });
+
+    it('keeps the rows of statements issued at the same time', async () => {
+      const results = await Promise.allSettled([
+        db.execute(`INSERT INTO w VALUES (7, 'g'), ${TOO_BIG}`),
+        db.execute("INSERT INTO w VALUES (8, 'h')"),
+        db.execute('COMMIT'),
+      ]);
+      expect(results.map(r => r.status)).toEqual(['rejected', 'fulfilled', 'fulfilled']);
+      expect(await all()).toEqual([[2], [3], [8]]);
+    });
+  });
+
+  it('puts back rows that a failed DELETE had removed, in the index too', async () => {
+    await db.execute('CREATE INDEX idx_t ON t (id)');
+    await db.execute('INSERT INTO t VALUES (2), (3)');
+    await db.execute('BEGIN');
+    const { heapFile, indexes } = db.catalog.getTable('t' as any);
+    const deleteTuple = heapFile.deleteTuple.bind(heapFile);
+    let calls = 0;
+    heapFile.deleteTuple = async (rid: any, ctx: any) => {
+      if (++calls === 3) throw new Error('disk error');
+      return deleteTuple(rid, ctx);
+    };
+    await expect(db.execute('DELETE FROM t')).rejects.toThrow('disk error');
+    await db.execute('COMMIT');
+
+    expect(await rows()).toEqual([[1], [2], [3]]);
+    const rids = [];
+    for await (const rid of indexes['idx_t' as any]!.tree.searchRange(null, null)) rids.push(rid);
+    expect(rids).toHaveLength(3);
+  });
+
   it('ends a transaction started from code', async () => {
     const txn = await db.txnManager.begin();
     await db.execute('INSERT INTO t VALUES (2)', txn.txnId);

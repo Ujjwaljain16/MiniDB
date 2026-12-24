@@ -245,7 +245,7 @@ INSERT INTO users VALUES (1, 'Ada');
 ROLLBACK; -- or COMMIT
 ```
 
-A `MiniDB` instance has one such transaction at a time, and every statement run without an explicit transaction id joins it. Outside `BEGIN`, each statement commits by itself. `CREATE TABLE` and `CREATE INDEX` are not undone by `ROLLBACK`.
+A `MiniDB` instance has one such transaction at a time, and every statement run without an explicit transaction id joins it. Outside `BEGIN`, each statement commits by itself. A statement that fails undoes only its own changes and leaves the transaction open. `CREATE TABLE` and `CREATE INDEX` are not undone by `ROLLBACK`.
 
 Implemented components:
 

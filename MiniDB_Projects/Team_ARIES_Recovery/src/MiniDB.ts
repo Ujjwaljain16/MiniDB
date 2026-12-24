@@ -20,7 +20,9 @@ import { Binder } from './sql/Binder.js';
 import { PhysicalPlanner } from './optimizer/PhysicalPlanner.js';
 import { Executor } from './execution/Executor.js';
 import type { TxnId, ResultSet } from './common/types.js';
-import type { IDiskManager, ILogManager } from './common/interfaces.js';
+import type { IDiskManager, ILogManager, Transaction } from './common/interfaces.js';
+import type { Statement } from './sql/AST.js';
+import { Mutex } from './common/Mutex.js';
 import { TxnState } from './common/interfaces.js';
 import { POOL_SIZE } from './common/config.js';
 
@@ -40,6 +42,7 @@ export class MiniDB {
   private isAcceptingQueries = false;
   /** Transaction opened with BEGIN; statements run without a txnId belong to it. */
   private sessionTxnId: TxnId | undefined;
+  private statementTurns = new WeakMap<Transaction, Mutex>();
   /** File that exists only while the database is closed with every page on disk. */
   private cleanMarker: string | null = null;
 
@@ -116,9 +119,27 @@ export class MiniDB {
       return this.controlTransaction(stmt.kind, txnId);
     }
 
+    const currentTxnId = txnId ?? this.sessionTxnId;
+    if (currentTxnId === undefined) return this.runStatement(stmt);
+    return this.inTurn(currentTxnId, () => this.runStatement(stmt, currentTxnId));
+  }
+
+  /**
+   * Statements of one transaction run one after another: undoing a failed one
+   * walks the transaction's log, which must not hold another's changes too.
+   */
+  private inTurn<T>(txnId: TxnId, statement: () => Promise<T>): Promise<T> {
+    const txn = this.txnManager.getTransaction(txnId);
+    if (!txn) return statement();
+    let turns = this.statementTurns.get(txn);
+    if (!turns) this.statementTurns.set(txn, turns = new Mutex());
+    return turns.run(statement);
+  }
+
+  private async runStatement(stmt: Statement, txnId?: TxnId): Promise<ResultSet> {
     // Wrap in auto-txn if none provided
     let autoCommit = false;
-    let currentTxnId = txnId ?? this.sessionTxnId;
+    let currentTxnId = txnId;
     let txn: any;
     if (!currentTxnId) {
       txn = await this.txnManager.begin();
@@ -128,6 +149,7 @@ export class MiniDB {
       txn = Array.from(this.txnManager.activeTransactions().values()).find(t => t.txnId === currentTxnId);
       if (!txn) throw new Error('Transaction not found');
     }
+    const savepoint = this.txnManager.savepoint(txn);
 
     try {
       const ctx = {
@@ -237,6 +259,8 @@ export class MiniDB {
         // The deadlock detector picked this transaction, so BEGIN is needed again.
         this.sessionTxnId = undefined;
         await this.txnManager.abort(currentTxnId!);
+      } else if (txn.state !== TxnState.ABORTED) {
+        await this.txnManager.rollbackTo(txn, savepoint);
       }
       throw err;
     }
@@ -257,7 +281,7 @@ export class MiniDB {
       return { columns: ['Result'], rows: [['Transaction rolled back']] };
     }
     try {
-      await this.txnManager.commit(current);
+      await this.inTurn(current, () => this.txnManager.commit(current));
     } catch (err) {
       await this.txnManager.abort(current).catch(console.error);
       throw err;

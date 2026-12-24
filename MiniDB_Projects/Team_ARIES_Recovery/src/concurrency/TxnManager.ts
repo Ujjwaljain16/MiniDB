@@ -4,6 +4,12 @@ import type { TxnId, LSN } from '../common/types.js';
 import { INVALID_LSN } from '../common/types.js';
 import { isDataChange } from '../recovery/Undo.js';
 
+/** A point in a transaction that it can be rolled back to. */
+export interface Savepoint {
+  readonly lsn: LSN;
+  readonly commitActions: number;
+}
+
 export class TxnManager implements ITxnManager {
   private nextTxnId = 1 as TxnId;
   private active = new Map<TxnId, Transaction>();
@@ -90,15 +96,7 @@ export class TxnManager implements ITxnManager {
     // A statement still waiting for a lock must not resume in the middle of the undo.
     this.lockManager.cancelWaits(txnId);
 
-    let nextLsn = txn.prevLsn;
-    while (nextLsn !== txn.beginLsn) {
-      const record = await this.logManager.read(nextLsn);
-      if (isDataChange(record)) {
-        if (!this.undoChange) throw new Error(`Cannot undo ${record.type} of txn ${txnId}: no undo handler`);
-        txn.prevLsn = await this.undoChange(record);
-      }
-      nextLsn = record.prevLsn;
-    }
+    await this.undoBackTo(txn, txn.beginLsn);
 
     const lsn = await this.logManager.append({
       txnId,
@@ -111,6 +109,28 @@ export class TxnManager implements ITxnManager {
 
     txn.prevLsn = lsn;
     this.active.delete(txnId);
+  }
+
+  savepoint(txn: Transaction): Savepoint {
+    return { lsn: txn.prevLsn, commitActions: txn.onCommit?.length ?? 0 };
+  }
+
+  /** Undo what the transaction did since `savepoint`. It stays active and keeps its locks. */
+  async rollbackTo(txn: Transaction, savepoint: Savepoint): Promise<void> {
+    await this.undoBackTo(txn, savepoint.lsn);
+    txn.onCommit?.splice(savepoint.commitActions);
+  }
+
+  private async undoBackTo(txn: Transaction, stopLsn: LSN): Promise<void> {
+    let nextLsn = txn.prevLsn;
+    while (nextLsn !== stopLsn) {
+      const record = await this.logManager.read(nextLsn);
+      if (isDataChange(record)) {
+        if (!this.undoChange) throw new Error(`Cannot undo ${record.type} of txn ${txn.txnId}: no undo handler`);
+        txn.prevLsn = await this.undoChange(record);
+      }
+      nextLsn = record.prevLsn;
+    }
   }
 
   getTransaction(txnId: TxnId): Transaction | undefined {

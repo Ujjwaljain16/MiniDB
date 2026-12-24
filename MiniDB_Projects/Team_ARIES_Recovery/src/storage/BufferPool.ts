@@ -2,6 +2,7 @@ import type { IBufferPool, BufferPoolStats, ILogManager, IDiskManager, PageKind,
 import type { PageId, LSN } from '../common/types.js';
 import { INVALID_LSN } from '../common/types.js';
 import { PAGE_SIZE } from '../common/config.js';
+import { Mutex } from '../common/Mutex.js';
 import { Page } from './Page.js';
 
 export type { PageKind, PageEvent } from '../common/interfaces.js';
@@ -27,6 +28,8 @@ export class BufferPool implements IBufferPool {
   private frames: Frame[];
   private pageTable: Map<PageId, number>; // pageId -> frame index
   private currentTimestamp: number = 0;
+  /** Held while a frame changes pages, so two misses never pick the same one. */
+  private replacing = new Mutex();
   public K: number = 2;
   public onPageEvent: ((e: PageEvent) => void) | null = null;
 
@@ -113,41 +116,75 @@ export class BufferPool implements IBufferPool {
 
   /** Pick a frame to reuse, writing back and dropping the page it holds. */
   private async evictVictim(): Promise<number> {
-    const fi = this.selectVictim();
-    const victim = this.frames[fi]!;
+    while (true) {
+      const fi = this.selectVictim();
+      const victim = this.frames[fi]!;
+      if (victim.pageId === -1) return fi;
 
-    if (victim.pageId !== -1) {
+      const dirty = victim.isDirty;
+      if (dirty) {
+        await this.writeBack(fi);
+        // The page stays readable during the write, so it may be in use again.
+        if (victim.pinCount > 0 || victim.isDirty) {
+          this.reportFlush(fi);
+          continue;
+        }
+      }
+
       this.statsCounters.evictions++;
       if (this.onPageEvent !== null) {
-        this.onPageEvent({ type: 'evict', pageId: victim.pageId, frame: fi, kind: pageKind(victim.pageId, victim.buffer), dirty: victim.isDirty });
+        this.onPageEvent({ type: 'evict', pageId: victim.pageId, frame: fi, kind: pageKind(victim.pageId, victim.buffer), dirty });
       }
-      if (victim.isDirty) {
-        // WAL Rule: flush log up to victim's page LSN before evicting
-        if (victim.pageLsn !== INVALID_LSN) {
-          await this.logManager.flush(victim.pageLsn);
-        }
-        await this.diskManager.writePage(victim.pageId, victim.buffer);
-        if (this.onPageEvent !== null) {
-          this.onPageEvent({ type: 'flush', pageId: victim.pageId, frame: fi, kind: pageKind(victim.pageId, victim.buffer) });
-        }
-      }
+      if (dirty) this.reportFlush(fi);
       this.pageTable.delete(victim.pageId);
+      victim.pageId = -1 as PageId;
+      return fi;
     }
-    return fi;
+  }
+
+  /** Write a frame out as it is now. Changes made during the write leave it dirty. */
+  private async writeBack(fi: number): Promise<void> {
+    const frame = this.frames[fi]!;
+    const { pageId, pageLsn, recLsn } = frame;
+    const contents = Buffer.from(frame.buffer);
+    frame.isDirty = false;
+    frame.recLsn = INVALID_LSN;
+    try {
+      // WAL Rule: the log must be on disk up to the page's LSN first
+      if (pageLsn !== INVALID_LSN) await this.logManager.flush(pageLsn);
+      await this.diskManager.writePage(pageId, contents);
+    } catch (err) {
+      frame.isDirty = true;
+      frame.recLsn = recLsn;
+      throw err;
+    }
+  }
+
+  private reportFlush(fi: number): void {
+    if (this.onPageEvent !== null) {
+      const { pageId, buffer } = this.frames[fi]!;
+      this.onPageEvent({ type: 'flush', pageId, frame: fi, kind: pageKind(pageId, buffer) });
+    }
   }
 
   async fetchPage(pageId: PageId): Promise<Buffer> {
-    if (this.pageTable.has(pageId)) {
-      this.statsCounters.hits++;
-      const fi = this.pageTable.get(pageId)!;
-      this.frames[fi]!.pinCount++;
-      this.updateHistory(fi);
-      if (this.onPageEvent !== null) {
-        this.onPageEvent({ type: 'hit', pageId, frame: fi, kind: pageKind(pageId, this.frames[fi]!.buffer) });
-      }
-      return this.frames[fi]!.buffer;
-    }
+    return this.pinResident(pageId) ??
+      this.replacing.run(async () => this.pinResident(pageId) ?? this.loadPage(pageId));
+  }
 
+  private pinResident(pageId: PageId): Buffer | null {
+    const fi = this.pageTable.get(pageId);
+    if (fi === undefined) return null;
+    this.statsCounters.hits++;
+    this.frames[fi]!.pinCount++;
+    this.updateHistory(fi);
+    if (this.onPageEvent !== null) {
+      this.onPageEvent({ type: 'hit', pageId, frame: fi, kind: pageKind(pageId, this.frames[fi]!.buffer) });
+    }
+    return this.frames[fi]!.buffer;
+  }
+
+  private async loadPage(pageId: PageId): Promise<Buffer> {
     this.statsCounters.misses++;
     const fi = await this.evictVictim();
     const victim = this.frames[fi]!;
@@ -168,7 +205,11 @@ export class BufferPool implements IBufferPool {
     return victim.buffer;
   }
 
-  async newPage(): Promise<[PageId, Buffer]> {
+  newPage(): Promise<[PageId, Buffer]> {
+    return this.replacing.run(() => this.allocateFrame());
+  }
+
+  private async allocateFrame(): Promise<[PageId, Buffer]> {
     const fi = await this.evictVictim();
     const victim = this.frames[fi]!;
 
@@ -206,17 +247,9 @@ export class BufferPool implements IBufferPool {
   async flushPage(pageId: PageId): Promise<void> {
     const fi = this.pageTable.get(pageId);
     if (fi === undefined) return;
-    const frame = this.frames[fi]!;
-    if (frame.isDirty) {
-      if (frame.pageLsn !== INVALID_LSN) {
-        await this.logManager.flush(frame.pageLsn);
-      }
-      await this.diskManager.writePage(frame.pageId, frame.buffer);
-      frame.isDirty = false;
-      frame.recLsn = INVALID_LSN;
-      if (this.onPageEvent !== null) {
-        this.onPageEvent({ type: 'flush', pageId, frame: fi, kind: pageKind(pageId, frame.buffer) });
-      }
+    if (this.frames[fi]!.isDirty) {
+      await this.writeBack(fi);
+      this.reportFlush(fi);
     }
   }
 
@@ -224,15 +257,8 @@ export class BufferPool implements IBufferPool {
     for (let i = 0; i < this.poolSize; i++) {
       const frame = this.frames[i]!;
       if (frame.pageId !== -1 && frame.isDirty) {
-        if (frame.pageLsn !== INVALID_LSN) {
-          await this.logManager.flush(frame.pageLsn);
-        }
-        await this.diskManager.writePage(frame.pageId, frame.buffer);
-        frame.isDirty = false;
-        frame.recLsn = INVALID_LSN;
-        if (this.onPageEvent !== null) {
-          this.onPageEvent({ type: 'flush', pageId: frame.pageId, frame: i, kind: pageKind(frame.pageId, frame.buffer) });
-        }
+        await this.writeBack(i);
+        this.reportFlush(i);
       }
     }
   }

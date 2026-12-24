@@ -198,12 +198,22 @@ export class HeapFile implements IHeapFile {
     const requiredBytes = buf.length;
 
     // A new record also needs a slot directory entry on the page
-    let targetPageId = await this.fsm.findFreePageAmong(requiredBytes + SLOT_ENTRY_SIZE, own);
-    let pageBuf: Buffer;
+    const requiredSpace = requiredBytes + SLOT_ENTRY_SIZE;
+    let targetPageId = await this.fsm.findFreePageAmong(requiredSpace, own);
+    let pageBuf: Buffer | null = null;
 
-    if (targetPageId !== null) {
+    while (targetPageId !== null) {
       pageBuf = await this.bufferPool.fetchPage(targetPageId);
-    } else {
+      const freeSpace = new Page(pageBuf).freeSpace();
+      if (freeSpace >= requiredSpace) break;
+
+      // The map is only a hint: another insert may have used the space since.
+      this.bufferPool.unpinPage(targetPageId, false);
+      await this.fsm.updateFreeSpace(targetPageId, freeSpace);
+      targetPageId = await this.fsm.findFreePageAmong(requiredSpace, own);
+    }
+
+    if (targetPageId === null || pageBuf === null) {
       let newPId: PageId;
       [newPId, pageBuf] = await this.bufferPool.newPage();
       targetPageId = newPId;

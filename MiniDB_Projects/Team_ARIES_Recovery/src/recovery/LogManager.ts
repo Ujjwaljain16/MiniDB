@@ -5,6 +5,7 @@ import path from 'path';
 import type { ILogManager, LogRecord } from '../common/interfaces.js';
 import type { LSN } from '../common/types.js';
 import { INVALID_LSN } from '../common/types.js';
+import { Mutex } from '../common/Mutex.js';
 import { encodeLogRecord, decodeLogRecord, findRecord } from './LogRecord.js';
 
 export class LogManager implements ILogManager {
@@ -14,6 +15,7 @@ export class LogManager implements ILogManager {
   private initialized: boolean = false;
   
   private logBuffer: { lsn: LSN, data: Buffer }[] = [];
+  private flushing = new Mutex();
   
   constructor(private walPath: string) {}
 
@@ -41,7 +43,12 @@ export class LogManager implements ILogManager {
     return lsn;
   }
 
-  async flush(upToLsn: LSN): Promise<void> {
+  /** One at a time: an LSN is a file offset, so no record may be written twice. */
+  flush(upToLsn: LSN): Promise<void> {
+    return this.flushing.run(() => this.writeBuffered(upToLsn));
+  }
+
+  private async writeBuffered(upToLsn: LSN): Promise<void> {
     if (!this.logFileHandle) await this.init();
     
     if (Number(this.flushedLsn_) > Number(upToLsn)) {

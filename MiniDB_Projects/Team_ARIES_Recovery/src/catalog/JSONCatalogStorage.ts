@@ -1,8 +1,11 @@
 import * as fs from 'fs/promises';
 import type { CatalogStorage } from './CatalogStorage.js';
 import type { CatalogEntry } from '../common/interfaces.js';
+import { Mutex } from '../common/Mutex.js';
 
 export class JSONCatalogStorage implements CatalogStorage {
+  private saving = new Mutex();
+
   constructor(private readonly filepath: string) {}
 
   async load(): Promise<Record<string, CatalogEntry>> {
@@ -18,6 +21,7 @@ export class JSONCatalogStorage implements CatalogStorage {
   }
 
   async save(state: Record<string, CatalogEntry>): Promise<void> {
-    await fs.writeFile(this.filepath, JSON.stringify(state, null, 2), 'utf-8');
+    const json = JSON.stringify(state, null, 2);
+    await this.saving.run(() => fs.writeFile(this.filepath, json, 'utf-8'));
   }
 }

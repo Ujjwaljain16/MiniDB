@@ -77,11 +77,14 @@ export class MiniDB {
 
   /**
    * An opened database that lives entirely in memory: no file system, no
-   * recovery and no deadlock-detector timer, so it also runs in a browser.
+   * recovery and no timer while nothing waits for a lock, so it also runs in a
+   * browser.
    */
   static async inMemory(opts: { poolSize?: number } = {}): Promise<MiniDB> {
     const db = new MiniDB(':memory:', opts.poolSize ?? POOL_SIZE);
     await db.setup(new MemDiskManager(), new MemLogManager(), new MemCatalogStorage());
+    db.deadlockDetector = new DeadlockDetector(db.lockManager, db.txnManager);
+    db.deadlockDetector.startOnWait(db.lockManager);
     db.isAcceptingQueries = true;
     return db;
   }

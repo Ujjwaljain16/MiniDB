@@ -55,8 +55,36 @@ describe('MiniDB.inMemory', () => {
     expect(lsns[lsns.length - 1]).toBeLessThan(db.logManager.currentLsn() as unknown as number);
   });
 
-  it('does not start the deadlock detector', () => {
-    expect(db.deadlockDetector).toBeUndefined();
+  it('breaks a deadlock, and runs the detector only while someone waits', async () => {
+    await db.execute('CREATE TABLE t (id INT)');
+    const older = await db.txnManager.begin();
+    const younger = await db.txnManager.begin();
+    await db.execute('INSERT INTO t VALUES (1)', older.txnId);
+    await db.execute('INSERT INTO t VALUES (2)', younger.txnId);
+    expect(db.deadlockDetector.running).toBe(false);
+
+    const survivor = db.execute('SELECT * FROM t', older.txnId);
+    const victim = db.execute('SELECT * FROM t', younger.txnId);
+    await expect(victim).rejects.toThrow('aborted while waiting for lock');
+    expect((await survivor).rows).toEqual([[1]]);
+    await db.txnManager.commit(older.txnId);
+    expect((await db.execute('SELECT * FROM t')).rows).toEqual([[1]]);
+
+    await new Promise(resolve => setTimeout(resolve, 250));
+    expect(db.deadlockDetector.running).toBe(false);
+  });
+
+  it('breaks two deadlocks at once', async () => {
+    const finished = [];
+    for (const table of ['a', 'b']) {
+      await db.execute(`CREATE TABLE ${table} (id INT)`);
+      const txns = [await db.txnManager.begin(), await db.txnManager.begin()];
+      for (const [i, txn] of txns.entries()) await db.execute(`INSERT INTO ${table} VALUES (${i})`, txn.txnId);
+      for (const txn of txns) {
+        finished.push(db.execute(`SELECT * FROM ${table}`, txn.txnId).then(res => res.rows, () => 'aborted'));
+      }
+    }
+    expect(await Promise.all(finished)).toEqual([[[0]], 'aborted', [[0]], 'aborted']);
   });
 });
 

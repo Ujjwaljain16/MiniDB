@@ -21,6 +21,8 @@ function ridKey(rid: RID): string {
 
 export class LockManager implements ILockManager {
   private lockTable = new Map<string, LockQueue>();
+  /** Called whenever a request has to wait. */
+  onWait: (() => void) | null = null;
 
   async acquireRowLock(txnId: TxnId, rid: RID, mode: LockMode): Promise<void> {
     const key = ridKey(rid);
@@ -54,6 +56,7 @@ export class LockManager implements ILockManager {
         return new Promise((resolve, reject) => {
           // Put the upgrade request at the FRONT of the wait queue to prioritize it
           queue.waiting.unshift({ txnId, mode, granted: false, resolve, reject });
+          this.onWait?.();
         });
       }
     }
@@ -72,6 +75,7 @@ export class LockManager implements ILockManager {
     // Otherwise, enqueue and wait
     return new Promise((resolve, reject) => {
       queue.waiting.push({ txnId, mode, granted: false, resolve, reject });
+      this.onWait?.();
     });
   }
 

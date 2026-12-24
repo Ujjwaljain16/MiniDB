@@ -21,6 +21,7 @@ import { PhysicalPlanner } from './optimizer/PhysicalPlanner.js';
 import { Executor } from './execution/Executor.js';
 import type { TxnId, ResultSet } from './common/types.js';
 import type { IDiskManager, ILogManager } from './common/interfaces.js';
+import { TxnState } from './common/interfaces.js';
 import { POOL_SIZE } from './common/config.js';
 
 export class MiniDB {
@@ -37,6 +38,8 @@ export class MiniDB {
   public executor!: Executor;
 
   private isAcceptingQueries = false;
+  /** Transaction opened with BEGIN; statements run without a txnId belong to it. */
+  private sessionTxnId: TxnId | undefined;
   /** File that exists only while the database is closed with every page on disk. */
   private cleanMarker: string | null = null;
 
@@ -108,9 +111,14 @@ export class MiniDB {
       return this.handleAdminCommand(trimmed);
     }
 
+    const stmt = parseSQL(trimmed);
+    if (stmt.kind === 'begin' || stmt.kind === 'commit' || stmt.kind === 'abort') {
+      return this.controlTransaction(stmt.kind, txnId);
+    }
+
     // Wrap in auto-txn if none provided
     let autoCommit = false;
-    let currentTxnId = txnId;
+    let currentTxnId = txnId ?? this.sessionTxnId;
     let txn: any;
     if (!currentTxnId) {
       txn = await this.txnManager.begin();
@@ -122,7 +130,6 @@ export class MiniDB {
     }
 
     try {
-      const stmt = parseSQL(trimmed);
       const ctx = {
         txn,
         txnId: currentTxnId,
@@ -226,9 +233,36 @@ export class MiniDB {
     } catch (err) {
       if (autoCommit && currentTxnId) {
         await this.txnManager.abort(currentTxnId).catch(console.error);
+      } else if (currentTxnId === this.sessionTxnId && txn.state === TxnState.ABORTED) {
+        // The deadlock detector picked this transaction, so BEGIN is needed again.
+        this.sessionTxnId = undefined;
+        await this.txnManager.abort(currentTxnId!);
       }
       throw err;
     }
+  }
+
+  private async controlTransaction(kind: 'begin' | 'commit' | 'abort', txnId?: TxnId): Promise<ResultSet> {
+    const current = txnId ?? this.sessionTxnId;
+    if (kind === 'begin') {
+      if (current !== undefined) throw new Error('A transaction is already active');
+      this.sessionTxnId = (await this.txnManager.begin()).txnId;
+      return { columns: ['Result'], rows: [['Transaction started']] };
+    }
+
+    if (current === undefined) throw new Error('No transaction is active');
+    if (current === this.sessionTxnId) this.sessionTxnId = undefined;
+    if (kind === 'abort') {
+      await this.txnManager.abort(current);
+      return { columns: ['Result'], rows: [['Transaction rolled back']] };
+    }
+    try {
+      await this.txnManager.commit(current);
+    } catch (err) {
+      await this.txnManager.abort(current).catch(console.error);
+      throw err;
+    }
+    return { columns: ['Result'], rows: [['Transaction committed']] };
   }
 
   private async handleAdminCommand(cmd: string): Promise<ResultSet> {
@@ -294,6 +328,11 @@ export class MiniDB {
 
     if (this.deadlockDetector) {
       this.deadlockDetector.stop();
+    }
+
+    if (this.sessionTxnId !== undefined) {
+      await this.txnManager.abort(this.sessionTxnId);
+      this.sessionTxnId = undefined;
     }
 
     if (this.bufferPool) {

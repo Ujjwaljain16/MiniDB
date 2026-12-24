@@ -1,4 +1,5 @@
 import path from 'path';
+import { promises as fs } from 'fs';
 import { DiskManager } from './storage/DiskManager.js';
 import { MemDiskManager } from './storage/MemDiskManager.js';
 import { LogManager } from './recovery/LogManager.js';
@@ -36,6 +37,8 @@ export class MiniDB {
   public executor!: Executor;
 
   private isAcceptingQueries = false;
+  /** File that exists only while the database is closed with every page on disk. */
+  private cleanMarker: string | null = null;
 
   constructor(private readonly dataDir: string, private readonly poolSize: number = 64) {}
 
@@ -51,6 +54,14 @@ export class MiniDB {
 
     // The catalog is loaded first so pages re-created by redo get their table's heapId
     await recover(this.logManager, this.bufferPool, this.txnManager, this.dataDir, tableId => this.catalog.heapIdOf(tableId));
+
+    const cleanMarker = path.join(this.dataDir, 'clean_shutdown');
+    const wasClean = await fs.unlink(cleanMarker).then(() => true, err => {
+      if (err.code !== 'ENOENT') throw err;
+      return false;
+    });
+    if (!wasClean) await this.catalog.rebuildIndexes();
+    this.cleanMarker = cleanMarker;
 
     this.deadlockDetector = new DeadlockDetector(this.lockManager, this.txnManager);
     this.deadlockDetector.start();
@@ -285,17 +296,23 @@ export class MiniDB {
       this.deadlockDetector.stop();
     }
 
+    if (this.bufferPool) {
+      await this.bufferPool.flushAll();
+    }
+
     if (this.logManager) {
       await this.logManager.flush(this.logManager.currentLsn());
       await this.logManager.close();
     }
 
-    if (this.bufferPool) {
-      await this.bufferPool.flushAll();
-    }
-
     if (this.diskManager) {
       await this.diskManager.close();
     }
+
+    // Recovery will undo unfinished transactions in the heap but not in the indexes.
+    if (this.cleanMarker && this.txnManager.activeTransactions().size === 0) {
+      await fs.writeFile(this.cleanMarker, '');
+    }
+    this.cleanMarker = null;
   }
 }

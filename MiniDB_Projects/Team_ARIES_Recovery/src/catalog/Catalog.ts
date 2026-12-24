@@ -1,5 +1,6 @@
 import type { ICatalog, CatalogEntry, TableStats, IndexDef, IBufferPool, IDiskManager } from '../common/interfaces.js';
 import type { TableId, IndexId, PageId } from '../common/types.js';
+import { NULL_PAGE_ID } from '../common/types.js';
 import { DEFAULT_HEAP_ID } from '../common/config.js';
 import type { CatalogStorage } from './CatalogStorage.js';
 import { HeapFile } from '../storage/HeapFile.js';
@@ -104,18 +105,31 @@ export class Catalog implements ICatalog {
 
   async createIndex(tableId: TableId, def: IndexDef): Promise<void> {
     const table = this.getTable(tableId);
+    await this.buildIndex(table, def);
+    await this.flush();
+  }
+
+  /** Index pages are not logged, so after a crash every index is built again from its table. */
+  async rebuildIndexes(): Promise<void> {
+    for (const table of this.tablesMap.values()) {
+      for (const def of Object.values(table.indexes)) await this.buildIndex(table, def);
+    }
+    await this.flush();
+  }
+
+  /** Replace the index with a new tree holding the table's current rows. */
+  private async buildIndex(table: CatalogEntry, def: IndexDef): Promise<void> {
     const colDef = table.schema.find(c => c.name === def.column);
-    const tree = new BPlusTree(this.bufferPool, colDef!, def.rootPageId, async (newRoot) => {
-      await this.updateIndexRoot(tableId, def.indexId, newRoot);
+    const tree = new BPlusTree(this.bufferPool, colDef!, NULL_PAGE_ID, async (newRoot) => {
+      await this.updateIndexRoot(table.tableId, def.indexId, newRoot);
     });
-    table.indexes[def.indexId as any] = { ...def, tree };
+    table.indexes[def.indexId as any] = { ...def, rootPageId: NULL_PAGE_ID, tree };
 
     const colIdx = table.schema.findIndex(c => c.name === def.column);
     for await (const [rid, tuple] of table.heapFile.scan(table.schema)) {
       const key = tuple[colIdx];
       if (key !== null && key !== undefined) await tree.insert(key, rid);
     }
-    await this.flush();
   }
 
   async updateStats(tableId: TableId, stats: TableStats): Promise<void> {

@@ -427,6 +427,12 @@ A crash during DDL persistence could theoretically leave catalog metadata incons
 
 ---
 
+## Index Pages Are Not WAL Protected
+
+After a crash, every index is rebuilt from its table when the database opens, so that first open takes longer on large tables. The pages of the old index are not reclaimed.
+
+---
+
 ## Manual Page Pin Management
 
 The storage layer currently uses explicit:

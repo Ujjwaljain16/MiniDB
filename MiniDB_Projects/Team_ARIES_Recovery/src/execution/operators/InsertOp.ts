@@ -1,7 +1,6 @@
 import { Operator } from '../Operator.js';
 import type { PhysInsert } from '../../optimizer/PhysicalPlan.js';
 import type { ExecContext, TupleSlot } from '../../common/interfaces.js';
-import { LockMode } from '../../common/interfaces.js';
 import { evaluate } from '../Evaluator.js';
 
 export class InsertOp extends Operator {
@@ -28,12 +27,9 @@ export class InsertOp extends Operator {
       // Evaluate the row expressions
       const tuple = rowExprs.map(expr => evaluate(expr, [], []));
 
-      // insertTuple now handles the WAL appending safely while the page is pinned
-      const rid = await tableInfo.heapFile.insertTuple(tuple, tableInfo.schema, this.ctx);
-
-      // Acquire X lock on the newly created row
+      // insertTuple logs the row and takes its X lock while the page is pinned
       // (Phantom protection is limited as we do not take IX table locks)
-      await this.ctx.lockManager.acquireRowLock(this.ctx.txn.txnId, rid, LockMode.X);
+      const rid = await tableInfo.heapFile.insertTuple(tuple, tableInfo.schema, this.ctx);
 
       // Update B+ tree indexes if any exist
       for (const [idxName, idxInfo] of Object.entries(tableInfo.indexes)) {

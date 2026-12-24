@@ -46,12 +46,14 @@ export class DeleteOp extends Operator {
       // deleteTuple now handles the WAL appending safely
       await tableInfo.heapFile.deleteTuple(slot.rid, this.ctx);
 
-      // Update B+ tree indexes if any exist
+      // Index entries go at commit: until then an index scan must still find the
+      // row and wait for its lock. A rollback then has nothing to put back.
       for (const [idxName, idxInfo] of Object.entries(tableInfo.indexes)) {
         const colIdx = tableInfo.schema.findIndex(c => c.name === idxInfo.column);
         if (colIdx !== -1) {
           const key = slot.tuple[colIdx];
-          await idxInfo.tree.delete(key, slot.rid);
+          const rid = slot.rid;
+          (this.ctx.txn.onCommit ??= []).push(() => idxInfo.tree.delete(key, rid));
         }
       }
 

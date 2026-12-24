@@ -51,12 +51,16 @@ export class TxnManager implements ITxnManager {
     // 2. Flush WAL to make commit durable
     await this.logManager.flush(lsn);
 
-    // 3. Strict 2PL: Release all locks
-    this.lockManager.releaseAll(txnId);
-
     txn.state = TxnState.COMMITTED;
     txn.prevLsn = lsn;
-    this.active.delete(txnId);
+
+    try {
+      for (const action of txn.onCommit ?? []) await action();
+    } finally {
+      // 3. Strict 2PL: Release all locks
+      this.lockManager.releaseAll(txnId);
+      this.active.delete(txnId);
+    }
   }
 
   async abort(txnId: TxnId): Promise<void> {

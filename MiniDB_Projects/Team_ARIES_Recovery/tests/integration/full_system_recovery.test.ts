@@ -34,7 +34,7 @@ describe('Full System Integration: B+Tree Persistence and Recovery', () => {
     // We do bulk load for speed instead of parsing 10k INSERT INTO strings in JS test
     const entries: [any, any][] = [];
     for (let i = 0; i < 10000; i++) {
-      const rid = await table.heapFile.insertTuple([i, i * 2], schema, { txn: insertTxn, logManager: db.logManager } as any);
+      const rid = await table.heapFile.insertTuple([i, i * 2], schema, { txn: insertTxn, logManager: db.logManager, lockManager: db.lockManager } as any);
       entries.push([i, rid]);
     }
     await index.tree.bulkLoad(entries);

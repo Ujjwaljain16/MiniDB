@@ -5,7 +5,7 @@ import { LockMode } from '../../common/interfaces.js';
 import type { RID, Tuple } from '../../common/types.js';
 
 export class SeqScanOp extends Operator {
-  private iterator: AsyncIterableIterator<[RID, Tuple]> | undefined;
+  private iterator: AsyncIterableIterator<[RID, Tuple | null]> | undefined;
 
   constructor(private plan: PhysSeqScan) {
     super();
@@ -19,7 +19,8 @@ export class SeqScanOp extends Operator {
     }
     
     // We scan using the schema required by the query plan
-    this.iterator = tableInfo.heapFile.scan(this.plan.schema);
+    this.iterator = tableInfo.heapFile.scanPending(
+      this.plan.schema, (rid: RID) => ctx.lockManager.isLocked(rid, ctx.txn.txnId));
   }
 
   async next(): Promise<TupleSlot | null> {
@@ -35,9 +36,9 @@ export class SeqScanOp extends Operator {
       // Strict 2PL: Acquire Shared Lock for read visibility
       const contended = lockManager.isLocked(rid, txn.txnId);
       await lockManager.acquireRowLock(txn.txnId, rid, LockMode.S);
-      if (!contended) return { tuple, rid };
+      if (tuple && !contended) return { tuple, rid };
 
-      // The holder may have rolled the row back while we waited for it.
+      // The holder may have changed the row, or rolled a change back, before we got the lock.
       const current = await catalog.getTable(this.plan.tableId).heapFile.getTuple(rid, this.plan.schema);
       if (current) return { tuple: current, rid };
     }

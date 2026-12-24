@@ -166,6 +166,13 @@ export interface IHeapFile {
    */
   scan(schema: Schema): AsyncIterableIterator<[RID, Tuple]>;
 
+  /**
+   * Like scan, but a slot that `isPending` says another transaction is working
+   * on is yielded without its tuple, even when it is empty: the change may
+   * still be rolled back, so the caller must lock the row and read it then.
+   */
+  scanPending(schema: Schema, isPending: (rid: RID) => boolean): AsyncIterableIterator<[RID, Tuple | null]>;
+
   /** Total number of pages in this heap file (including FSM metadata page). */
   pageCount(): number;
 }
@@ -343,6 +350,8 @@ export interface Transaction {
    * Used by the undo pass to walk the transaction's log in reverse.
    */
   prevLsn:        LSN;
+  /** Work put off until the transaction has committed, run before its locks are released. */
+  onCommit?:      Array<() => Promise<void>>;
 }
 
 /**
